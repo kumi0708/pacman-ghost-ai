@@ -1,0 +1,524 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Pac-Man Ghost AI</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #000; color: #eee; font-family: ui-monospace, Menlo, Consolas, monospace; }
+  body { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 8px; box-sizing: border-box; }
+  #hud { display: flex; gap: 24px; font-size: 14px; letter-spacing: 1px; }
+  #hud b { color: #ffe600; font-weight: normal; }
+  canvas { height: min(80vh, 120vw * 31 / 28); aspect-ratio: 28 / 31; image-rendering: pixelated; background: #000; touch-action: none; }
+  #bar { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; font-size: 12px; }
+  button { background: #111; color: #ddd; border: 1px solid #446; border-radius: 4px; padding: 4px 10px; font: inherit; cursor: pointer; }
+  button.on { background: #223a8a; border-color: #6a8cff; color: #fff; }
+  #help { font-size: 11px; color: #889; text-align: center; max-width: 560px; line-height: 1.5; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <span>SCORE <b id="score">0</b></span>
+  <span>HIGH <b id="high">0</b></span>
+  <span>LEVEL <b id="level">1</b></span>
+  <span>MODE <b id="mode">-</b></span>
+</div>
+<canvas id="c" width="448" height="496"></canvas>
+<div id="bar">
+  <button id="bDebug">G: ターゲット表示</button>
+  <button id="bBug">B: 原作の上向きバグ</button>
+  <button id="bPause">P: 一時停止</button>
+</div>
+<div id="help">矢印キー / WASD / スワイプで移動。Blinky=赤(現在位置) Pinky=ピンク(4タイル先) Inky=水色(Blinkyとの挟み撃ち) Clyde=橙(8タイル以内で撤退)。Enter/Spaceで開始・再開。</div>
+
+<script>
+'use strict';
+// ---------------------------------------------------------------- maze
+const MAP = [
+"############################",
+"#............##............#",
+"#.####.#####.##.#####.####.#",
+"#o####.#####.##.#####.####o#",
+"#.####.#####.##.#####.####.#",
+"#..........................#",
+"#.####.##.########.##.####.#",
+"#.####.##.########.##.####.#",
+"#......##....##....##......#",
+"######.##### ## #####.######",
+"     #.##### ## #####.#     ",
+"     #.##          ##.#     ",
+"     #.## ###--### ##.#     ",
+"######.## #      # ##.######",
+"      .   #      #   .      ",
+"######.## #      # ##.######",
+"     #.## ######## ##.#     ",
+"     #.##          ##.#     ",
+"     #.## ######## ##.#     ",
+"######.## ######## ##.######",
+"#............##............#",
+"#.####.#####.##.#####.####.#",
+"#.####.#####.##.#####.####.#",
+"#o..##.......  .......##..o#",
+"###.##.##.########.##.##.###",
+"###.##.##.########.##.##.###",
+"#......##....##....##......#",
+"#.##########.##.##########.#",
+"#.##########.##.##########.#",
+"#..........................#",
+"############################",
+];
+const COLS = 28, ROWS = 31, T = 16, TUNNEL_ROW = 14;
+for (const r of MAP) if (r.length !== COLS) throw new Error('bad row: ' + r);
+if (MAP.length !== ROWS) throw new Error('bad rows');
+
+const UP = {x:0,y:-1}, LEFT = {x:-1,y:0}, DOWN = {x:0,y:1}, RIGHT = {x:1,y:0};
+const PRIORITY = [UP, LEFT, DOWN, RIGHT];          // 同距離のときの優先順位
+const NO_UP_ZONES = [[12,11],[15,11],[12,23],[15,23]]; // 原作の「上へ曲がれない」交差点
+
+function canEnter(tx, ty, door) {
+  if (ty < 0 || ty >= ROWS) return false;
+  if (tx < 0 || tx >= COLS) return ty === TUNNEL_ROW;
+  const ch = MAP[ty][tx];
+  if (ch === '#') return false;
+  if (ch === '-') return door;
+  return true;
+}
+function wrapTile(e) {
+  if (e.tx < 0) e.tx = COLS - 1; else if (e.tx >= COLS) e.tx = 0;
+}
+
+// ---------------------------------------------------------------- state
+const cv = document.getElementById('c'), ctx = cv.getContext('2d');
+const $ = id => document.getElementById(id);
+let opts = { debug: true, bug: false };
+let G;   // game state
+let high = +(localStorage.getItem('pacHigh') || 0);
+
+const GHOST_DEFS = [
+  { name:'Blinky', color:'#ff2a2a', scatter:[25,-3] },
+  { name:'Pinky',  color:'#ffb8de', scatter:[2,-3] },
+  { name:'Inky',   color:'#2ae6ff', scatter:[27,31] },
+  { name:'Clyde',  color:'#ffa030', scatter:[0,31] },
+];
+const SCHEDULE = [7,20,7,20,5,20,5,Infinity];   // Scatter, Chase, Scatter, ...
+
+function newGame() {
+  G = { score:0, lives:3, level:1, over:false, started:false, paused:false, t:0 };
+  buildLevel();
+  resetActors();
+  G.phase = 'ready'; G.phaseT = 0;
+}
+function buildLevel() {
+  G.dots = MAP.map(r => r.split('').map(c => c === '.' ? 1 : c === 'o' ? 2 : 0));
+  G.dotsLeft = G.dots.flat().filter(v => v).length;
+}
+function resetActors() {
+  const lv = G.level;
+  G.pac = { tx:13, ty:23, dx:0, dy:0, prog:0, fx:-1, fy:0, wx:-1, wy:0, mouth:0, dying:0 };
+  G.ghosts = GHOST_DEFS.map((d, i) => {
+    const g = { id:i, def:d, state:'house', fright:false, reverse:false, tx:0, ty:0, dx:0, dy:0, prog:0,
+                x:14, y:14.5, target:[0,0], pivot:null, phase:0 };
+    if (i === 0) { g.state = 'normal'; g.tx = 13; g.ty = 11; g.dx = -1; }
+    if (i === 1) { g.x = 14;   g.y = 14.5; }
+    if (i === 2) { g.x = 12.2; g.y = 14.5; }
+    if (i === 3) { g.x = 15.8; g.y = 14.5; }
+    return g;
+  });
+  G.modeIdx = 0; G.modeT = 0; G.frightT = 0; G.combo = 0;
+  G.dotsSinceLife = 0; G.idleT = 0;
+  G.frightDur = Math.max(0, 6 - (lv - 1) * 0.9);
+  G.speedMul = 1 + Math.min(lv - 1, 10) * 0.025;
+}
+const isScatter = () => G.modeIdx % 2 === 0;
+
+// ---------------------------------------------------------------- movement
+function pos(e) {
+  if (e.state === 'house' || e.state === 'leaving' || e.state === 'entering') return [e.x, e.y];
+  return [e.tx + 0.5 + e.dx * e.prog, e.ty + 0.5 + e.dy * e.prog];
+}
+function advance(e, dist, onCenter) {
+  for (let guard = 0; dist > 1e-9 && guard < 8; guard++) {
+    if (!e.dx && !e.dy) return;
+    const need = 1 - e.prog;
+    if (dist < need) { e.prog += dist; return; }
+    dist -= need;
+    e.tx += e.dx; e.ty += e.dy; e.prog = 0; wrapTile(e);
+    onCenter(e);
+  }
+}
+function reverse(e) {
+  if (!e.dx && !e.dy) return;
+  e.tx += e.dx; e.ty += e.dy; e.prog = 1 - e.prog; e.dx = -e.dx; e.dy = -e.dy; wrapTile(e);
+}
+
+// ---------------------------------------------------------------- pacman
+function pacCenter(p) {
+  const v = G.dots[p.ty] && G.dots[p.ty][p.tx];
+  if (v) {
+    G.dots[p.ty][p.tx] = 0; G.dotsLeft--; G.dotsSinceLife++; G.idleT = 0;
+    if (v === 1) addScore(10);
+    else { addScore(50); startFright(); }
+  }
+  if (canEnter(p.tx + p.wx, p.ty + p.wy, false)) { p.dx = p.wx; p.dy = p.wy; }
+  else if (!canEnter(p.tx + p.dx, p.ty + p.dy, false)) { p.dx = 0; p.dy = 0; p.prog = 0; }
+  if (p.dx || p.dy) { p.fx = p.dx; p.fy = p.dy; }
+}
+function updatePac(dt) {
+  const p = G.pac;
+  if ((p.dx || p.dy) && p.wx === -p.dx && p.wy === -p.dy) reverse(p);
+  if (!p.dx && !p.dy && canEnter(p.tx + p.wx, p.ty + p.wy, false)) { p.dx = p.wx; p.dy = p.wy; p.prog = 0; }
+  if (p.dx || p.dy) { p.fx = p.dx; p.fy = p.dy; p.mouth += dt * 14; }
+  const speed = (G.frightT > 0 ? 8.6 : 7.6) * G.speedMul * (G.speedMul > 1 ? 1 : 1);
+  advance(p, speed * dt, pacCenter);
+}
+
+// ---------------------------------------------------------------- ghost AI
+function chaseTarget(g) {
+  const p = G.pac, b = G.ghosts[0];
+  const pf = { x:p.fx, y:p.fy };
+  const up = pf.y === -1;
+  g.pivot = null;
+  switch (g.id) {
+    case 0: return [p.tx, p.ty];
+    case 1: {
+      let x = p.tx + 4 * pf.x, y = p.ty + 4 * pf.y;
+      if (opts.bug && up) x -= 4;
+      return [x, y];
+    }
+    case 2: {
+      let ax = p.tx + 2 * pf.x, ay = p.ty + 2 * pf.y;
+      if (opts.bug && up) ax -= 2;
+      g.pivot = [ax, ay];
+      return [b.tx + 2 * (ax - b.tx), b.ty + 2 * (ay - b.ty)];
+    }
+    default: {
+      const d2 = (g.tx - p.tx) ** 2 + (g.ty - p.ty) ** 2;
+      return d2 >= 64 ? [p.tx, p.ty] : g.def.scatter;
+    }
+  }
+}
+function ghostTarget(g) {
+  if (g.state === 'eyes') return [13, 11];
+  if (isScatter()) { g.pivot = null; return g.def.scatter; }
+  return chaseTarget(g);
+}
+
+function ghostCenter(g) {
+  if (g.state === 'eyes' && g.ty === 11 && (g.tx === 13 || g.tx === 14)) {
+    g.state = 'entering'; g.x = g.tx + 0.5; g.y = g.ty + 0.5; g.dx = g.dy = 0; return;
+  }
+  if (g.reverse) {
+    g.reverse = false;
+    if (canEnter(g.tx - g.dx, g.ty - g.dy, g.state === 'eyes')) { g.dx = -g.dx; g.dy = -g.dy; return; }
+  }
+  const eyes = g.state === 'eyes';
+  const target = ghostTarget(g);
+  g.target = target;
+  const noUp = !eyes && !g.fright && NO_UP_ZONES.some(z => z[0] === g.tx && z[1] === g.ty);
+  let cands = [];
+  for (const d of PRIORITY) {
+    if (d.x === -g.dx && d.y === -g.dy) continue;                    // Uターン禁止
+    if (noUp && d === UP) continue;
+    if (!canEnter(g.tx + d.x, g.ty + d.y, eyes)) continue;
+    cands.push(d);
+  }
+  if (!cands.length) cands = [{ x:-g.dx, y:-g.dy }];
+  let pick;
+  if (g.fright && !eyes) pick = cands[Math.floor(Math.random() * cands.length)];
+  else {
+    let best = Infinity;
+    for (const d of cands) {                                          // 距離の二乗で比較、同距離は 上→左→下→右
+      const dd = (g.tx + d.x - target[0]) ** 2 + (g.ty + d.y - target[1]) ** 2;
+      if (dd < best) { best = dd; pick = d; }
+    }
+  }
+  g.dx = pick.x; g.dy = pick.y;
+}
+
+function ghostSpeed(g) {
+  const m = G.speedMul;
+  if (g.state === 'eyes') return 12;
+  if (g.ty === TUNNEL_ROW && (g.tx < 6 || g.tx > 21)) return 7.1 * 0.55 * m;
+  if (g.fright) return 7.1 * 0.55 * m;
+  let s = 7.1 * m;
+  if (g.id === 0) { if (G.dotsLeft <= 10) s *= 1.12; else if (G.dotsLeft <= 20) s *= 1.06; }  // Cruise Elroy 風
+  return s;
+}
+const moveToward = (v, to, step) => Math.abs(to - v) <= step ? to : v + Math.sign(to - v) * step;
+
+function updateGhost(g, dt) {
+  switch (g.state) {
+    case 'house':
+      g.phase += dt * 6;
+      g.y = 14.5 + Math.sin(g.phase) * 0.25;
+      break;
+    case 'leaving': {
+      const s = 4.5 * dt;
+      if (g.x !== 14) { g.x = moveToward(g.x, 14, s); g.y = moveToward(g.y, 14.5, s); }
+      else {
+        g.y = moveToward(g.y, 11.5, s);
+        if (g.y === 11.5) {
+          g.state = 'normal'; g.tx = 13; g.ty = 11; g.dx = -1; g.dy = 0; g.prog = 0;
+          g.fright = G.frightT > 0;
+        }
+      }
+      break;
+    }
+    case 'entering': {
+      const s = 7 * dt;
+      if (g.x !== 14) g.x = moveToward(g.x, 14, s);
+      else { g.y = moveToward(g.y, 14.5, s); if (g.y === 14.5) { g.state = 'leaving'; g.fright = false; } }
+      break;
+    }
+    default:
+      advance(g, ghostSpeed(g) * dt, ghostCenter);
+  }
+}
+
+// ---------------------------------------------------------------- game flow
+function addScore(n) {
+  G.score += n;
+  if (G.score > high) { high = G.score; try { localStorage.setItem('pacHigh', high); } catch (e) {} }
+}
+function startFright() {
+  G.combo = 0;
+  if (G.frightDur <= 0) { for (const g of G.ghosts) if (g.state === 'normal') g.reverse = true; return; }
+  G.frightT = G.frightDur;
+  for (const g of G.ghosts) if (g.state === 'normal') { g.fright = true; g.reverse = true; }
+}
+function releaseLogic(dt) {
+  G.idleT += dt;
+  const waiting = G.ghosts.filter(g => g.state === 'house');
+  if (!waiting.length) return;
+  const g = waiting[0];
+  const need = [0, 0, 12, 30][g.id] ?? 0;
+  if (g.id === 1 || G.dotsSinceLife >= need || G.idleT > 4) {
+    g.state = 'leaving'; G.idleT = 0;
+  }
+}
+function collisions() {
+  const [px, py] = pos(G.pac);
+  for (const g of G.ghosts) {
+    if (g.state !== 'normal') continue;
+    const [gx, gy] = pos(g);
+    if (Math.hypot(px - gx, py - gy) > 0.65) continue;
+    if (g.fright) {
+      g.state = 'eyes'; g.fright = false;
+      G.combo++; addScore(100 * 2 ** G.combo);
+      G.popup = { x:gx, y:gy, text:String(100 * 2 ** G.combo), t:1 };
+    } else { G.phase = 'dying'; G.phaseT = 0; return; }
+  }
+}
+function update(dt) {
+  G.t += dt;
+  if (G.popup) { G.popup.t -= dt; if (G.popup.t <= 0) G.popup = null; }
+  switch (G.phase) {
+    case 'ready':
+      G.phaseT += dt;
+      if (G.started && G.phaseT > 1.8) G.phase = 'play';
+      return;
+    case 'dying':
+      G.phaseT += dt;
+      if (G.phaseT > 1.8) {
+        if (--G.lives <= 0) { G.phase = 'over'; return; }
+        resetActors(); G.phase = 'ready'; G.phaseT = 0;
+      }
+      return;
+    case 'clear':
+      G.phaseT += dt;
+      if (G.phaseT > 2) { G.level++; buildLevel(); resetActors(); G.phase = 'ready'; G.phaseT = 0; }
+      return;
+    case 'over': return;
+  }
+  // play
+  if (G.frightT > 0) {
+    G.frightT -= dt;
+    if (G.frightT <= 0) { G.frightT = 0; for (const g of G.ghosts) g.fright = false; }
+  } else {
+    G.modeT += dt;
+    if (G.modeT >= SCHEDULE[G.modeIdx]) {
+      G.modeT = 0; G.modeIdx++;
+      for (const g of G.ghosts) if (g.state === 'normal') g.reverse = true;
+    }
+  }
+  updatePac(dt);
+  releaseLogic(dt);
+  for (const g of G.ghosts) updateGhost(g, dt);
+  collisions();
+  if (G.phase === 'play' && G.dotsLeft <= 0) { G.phase = 'clear'; G.phaseT = 0; }
+}
+
+// ---------------------------------------------------------------- render
+function drawMaze() {
+  ctx.fillStyle = '#05053a';
+  for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
+    if (MAP[y][x] === '#') ctx.fillRect(x * T, y * T, T, T);
+  }
+  ctx.strokeStyle = '#2f4bff'; ctx.lineWidth = 2; ctx.beginPath();
+  const wall = (x, y) => x >= 0 && x < COLS && y >= 0 && y < ROWS && MAP[y][x] === '#';
+  for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
+    if (MAP[y][x] !== '#') continue;
+    const X = x * T, Y = y * T;
+    if (!wall(x, y - 1) && y > 0) { ctx.moveTo(X, Y + 1); ctx.lineTo(X + T, Y + 1); }
+    if (!wall(x, y + 1) && y < ROWS - 1) { ctx.moveTo(X, Y + T - 1); ctx.lineTo(X + T, Y + T - 1); }
+    if (!wall(x - 1, y) && x > 0) { ctx.moveTo(X + 1, Y); ctx.lineTo(X + 1, Y + T); }
+    if (!wall(x + 1, y) && x < COLS - 1) { ctx.moveTo(X + T - 1, Y); ctx.lineTo(X + T - 1, Y + T); }
+  }
+  ctx.stroke();
+  ctx.fillStyle = '#ffb8de';
+  for (let x = 13; x <= 14; x++) ctx.fillRect(x * T, 12 * T + 6, T, 3);
+}
+function drawDots() {
+  const blink = Math.floor(G.t * 4) % 2 === 0;
+  ctx.fillStyle = '#ffd9b0';
+  for (let y = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++) {
+    const v = G.dots[y][x];
+    if (v === 1) ctx.fillRect(x * T + 6, y * T + 6, 4, 4);
+    else if (v === 2 && blink) { ctx.beginPath(); ctx.arc(x * T + 8, y * T + 8, 6, 0, 7); ctx.fill(); }
+  }
+}
+function withWrap(x, fn) {
+  fn(x);
+  if (x < 1) fn(x + COLS); else if (x > COLS - 1) fn(x - COLS);
+}
+function drawPac() {
+  const p = G.pac; const [x, y] = pos(p);
+  const ang = Math.atan2(p.fy, p.fx);
+  let open = (Math.sin(p.mouth) + 1) / 2 * 0.9 + 0.05, sweep = Math.PI * 2;
+  if (G.phase === 'dying') { const k = Math.min(G.phaseT / 1.4, 1); open = k * Math.PI; }
+  if (G.phase === 'ready' && !p.dx && !p.dy) open = 0.6;
+  ctx.fillStyle = '#ffe600';
+  withWrap(x, xx => {
+    ctx.beginPath(); ctx.moveTo(xx * T, y * T);
+    const a = G.phase === 'dying' ? Math.PI * 1.5 : ang;
+    ctx.arc(xx * T, y * T, 7.2, a + open * (G.phase === 'dying' ? 1 : 0.5) , a + sweep - open * (G.phase === 'dying' ? 1 : 0.5));
+    ctx.closePath(); ctx.fill();
+  });
+}
+function drawGhost(g) {
+  const [x, y] = pos(g);
+  const flashing = G.frightT > 0 && G.frightT < 2 && Math.floor(G.t * 6) % 2 === 0;
+  const frightened = g.fright && g.state === 'normal';
+  withWrap(x, xx => {
+    const cx = xx * T, cy = y * T, r = 7.4;
+    if (g.state !== 'eyes') {
+      ctx.fillStyle = frightened ? (flashing ? '#fff' : '#2a2aff') : g.def.color;
+      ctx.beginPath();
+      ctx.arc(cx, cy - 1, r, Math.PI, 0);
+      ctx.lineTo(cx + r, cy + r);
+      const w = (G.t * 10) % 2 < 1;
+      for (let i = 0; i < 4; i++) {
+        const sx = cx + r - i * (r / 2);
+        ctx.lineTo(sx - r / 4, cy + r - ((i % 2) === (w ? 0 : 1) ? 3 : 0));
+        ctx.lineTo(sx - r / 2, cy + r);
+      }
+      ctx.closePath(); ctx.fill();
+    }
+    if (frightened) {
+      ctx.fillStyle = flashing ? '#f00' : '#ffd0a0';
+      ctx.fillRect(cx - 4, cy - 3, 2.5, 2.5); ctx.fillRect(cx + 2, cy - 3, 2.5, 2.5);
+    } else {
+      ctx.fillStyle = '#fff';
+      ctx.beginPath(); ctx.arc(cx - 3, cy - 2, 2.6, 0, 7); ctx.arc(cx + 3, cy - 2, 2.6, 0, 7); ctx.fill();
+      ctx.fillStyle = '#12127a';
+      const ox = g.dx * 1.3, oy = g.dy * 1.3;
+      ctx.beginPath(); ctx.arc(cx - 3 + ox, cy - 2 + oy, 1.3, 0, 7); ctx.arc(cx + 3 + ox, cy - 2 + oy, 1.3, 0, 7); ctx.fill();
+    }
+  });
+}
+function drawDebug() {
+  const p = G.pac;
+  for (const g of G.ghosts) {
+    if (g.state !== 'normal' || g.fright) continue;
+    const [gx, gy] = pos(g);
+    const t = isScatter() ? g.def.scatter : (g.id === 2 || g.id === 1 || g.id === 3 || g.id === 0 ? chaseTarget(g) : g.target);
+    g.target = t;
+    ctx.strokeStyle = g.def.color; ctx.fillStyle = g.def.color; ctx.lineWidth = 1;
+    ctx.globalAlpha = 0.75;
+    if (!isScatter() && g.id === 2 && g.pivot) {
+      const b = G.ghosts[0]; const [bx, by] = pos(b);
+      ctx.setLineDash([2, 3]);
+      ctx.beginPath(); ctx.moveTo(bx * T, by * T); ctx.lineTo((g.pivot[0] + .5) * T, (g.pivot[1] + .5) * T); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.strokeRect(g.pivot[0] * T + 4, g.pivot[1] * T + 4, T - 8, T - 8);
+    }
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath(); ctx.moveTo(gx * T, gy * T); ctx.lineTo((t[0] + .5) * T, (t[1] + .5) * T); ctx.stroke();
+    ctx.setLineDash([]);
+    if (t[1] >= -1 && t[1] <= ROWS) ctx.fillRect(t[0] * T + 3, t[1] * T + 3, T - 6, T - 6);
+    ctx.globalAlpha = 1;
+  }
+}
+function drawText(s, x, y, color) {
+  ctx.fillStyle = color; ctx.font = 'bold 14px ui-monospace, Menlo, monospace'; ctx.textAlign = 'center';
+  ctx.fillText(s, x, y);
+}
+function render() {
+  ctx.fillStyle = '#000'; ctx.fillRect(0, 0, cv.width, cv.height);
+  drawMaze(); drawDots();
+  if (opts.debug && G.phase === 'play') drawDebug();
+  if (G.phase !== 'dying' || G.phaseT > 0.4 || true) drawPac();
+  if (G.phase !== 'dying') for (const g of G.ghosts) drawGhost(g);
+  for (let i = 0; i < G.lives - 1; i++) {                       // 残機
+    ctx.fillStyle = '#ffe600'; ctx.beginPath(); ctx.moveTo(10 + i * 18, 486);
+    ctx.arc(10 + i * 18, 486, 6, 0.6, Math.PI * 2 - 0.6); ctx.fill();
+  }
+  if (G.popup) drawText(G.popup.text, G.popup.x * T, G.popup.y * T + 4, '#2ae6ff');
+  if (!G.started) { drawText('PRESS ENTER / SPACE / TAP', 224, 282, '#ffe600'); }
+  else if (G.phase === 'ready') drawText('READY!', 224, 282, '#ffe600');
+  if (G.phase === 'over') { drawText('GAME OVER', 224, 282, '#ff2a2a'); drawText('ENTER で再スタート', 224, 304, '#ccc'); }
+  if (G.paused) drawText('PAUSED', 224, 282, '#fff');
+  $('score').textContent = G.score; $('high').textContent = high; $('level').textContent = G.level;
+  $('mode').textContent = G.frightT > 0 ? 'FRIGHTENED' : isScatter() ? 'SCATTER' : 'CHASE';
+}
+
+// ---------------------------------------------------------------- input
+const KEYS = { ArrowUp:UP, w:UP, W:UP, ArrowLeft:LEFT, a:LEFT, A:LEFT, ArrowDown:DOWN, s:DOWN, S:DOWN, ArrowRight:RIGHT, d:RIGHT, D:RIGHT };
+function setWant(d) { G.pac.wx = d.x; G.pac.wy = d.y; }
+function startOrRestart() {
+  if (G.phase === 'over') { newGame(); G.started = true; return; }
+  G.started = true;
+}
+function toggle(name) { opts[name] = !opts[name]; sync(); }
+function sync() {
+  $('bDebug').classList.toggle('on', opts.debug);
+  $('bBug').classList.toggle('on', opts.bug);
+  $('bPause').classList.toggle('on', G.paused);
+}
+addEventListener('keydown', e => {
+  if (e.key === 'Enter' || e.key === ' ') { startOrRestart(); e.preventDefault(); return; }
+  if (e.key === 'p' || e.key === 'P') { G.paused = !G.paused; sync(); return; }
+  if (e.key === 'b' || e.key === 'B') { toggle('bug'); return; }
+  if (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') e.preventDefault();
+  if (e.key === 'D' && e.shiftKey) return;
+  if (e.key === 'g' || e.key === 'G') { toggle('debug'); return; }
+  const d = KEYS[e.key];
+  if (d) { if (!G.started) G.started = true; setWant(d); }
+});
+$('bDebug').onclick = () => toggle('debug');
+$('bBug').onclick = () => toggle('bug');
+$('bPause').onclick = () => { G.paused = !G.paused; sync(); };
+let touch = null;
+cv.addEventListener('touchstart', e => { touch = e.touches[0]; startOrRestart(); }, { passive:true });
+cv.addEventListener('touchmove', e => {
+  if (!touch) return;
+  const t = e.touches[0], dx = t.clientX - touch.clientX, dy = t.clientY - touch.clientY;
+  if (Math.hypot(dx, dy) < 18) return;
+  setWant(Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? RIGHT : LEFT) : (dy > 0 ? DOWN : UP));
+  touch = t;
+}, { passive:true });
+
+// ---------------------------------------------------------------- loop
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min((now - last) / 1000, 0.05); last = now;
+  if (!G.paused) update(dt);
+  render();
+  requestAnimationFrame(frame);
+}
+newGame(); sync();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
